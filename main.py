@@ -1,9 +1,19 @@
-import asyncio, logging, os, time
+"""NeuroHub 1.1.1. Replace main.py ONLY on top of the 1.1 update.
+DEV_ID: one numeric Telegram user ID. Does not grant access by itself.
+DEV_UNCAP_OUTPUT=1: omit the local chat max_tokens for this ID only.
+No migration. Uses the existing 1.0 storage and 1.1 media, formats and ui.
+"""
+import asyncio
+import logging
+import os
+import time
 from contextlib import suppress
+
 import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.types import Message, CallbackQuery, BotCommand, BufferedInputFile
 from aiogram.exceptions import TelegramAPIError
+
 import storage as db
 import ui
 import media
@@ -12,6 +22,45 @@ from formats import public, infer, render, FORMATS, ALIASES
 from provider import Usage, Notice
 
 COMMANDS = [('start','Меню'),('models','Модели'),('settings','Настройки'),('new','Новый диалог'),('files','Работа с файлами'),('save','Выгрузить ответ: /save pdf'),('cancel','Убрать вложения'),('web','Вопрос с поиском'),('noweb','Вопрос без поиска'),('last','Последняя картинка'),('clear','Очистить все диалоги'),('privacy','О данных'),('help','Помощь'),('id','Мой ID')]
+
+
+def dev_id():
+    raw = os.getenv('DEV_ID','').strip()
+    if not raw or raw == '0':
+        return 0
+    if not raw.isascii() or not raw.isdecimal() or len(raw)>19 or not 0<int(raw)<2**63:
+        logging.warning('Invalid DEV_ID. Developer mode disabled; expected one numeric Telegram user ID.')
+        return 0
+    return int(raw)
+
+
+class DeveloperClient(media.Client):
+    async def request(self,path,**kwargs):
+        if path=='/v1/chat/completions' and kwargs.get('payload') is not None:
+            kwargs['payload']=dict(kwargs['payload'])
+            kwargs['payload'].pop('max_tokens',None)
+        return await super().request(path,**kwargs)
+
+
+async def reserve(pool, owner, uid, mid, model, kind, voice):
+    # No schema changes. The original quota logic remains active if DEV_ID is unset.
+    if not owner:
+        return await db.reserve(pool,uid,mid,model,kind,voice)
+    async with pool.acquire() as c, c.transaction():
+        if uid!=owner:
+            per=db.number('DAILY_TEXT',30) if kind=='text' else db.number('DAILY_IMAGE',3)
+            await c.execute('SELECT pg_advisory_xact_lock(38720261)')
+            row=await c.fetchrow('''SELECT count(*) AS total,
+                count(*) FILTER (WHERE uid=$1 AND kind=$2) AS personal
+                FROM nh_requests WHERE created_at>=CURRENT_DATE AND uid<>$3''',uid,kind,owner)
+            if row['total']>=db.number('DAILY_TOTAL',100) or row['personal']>=per:
+                return 'Дневной лимит исчерпан. Обновление в 00:00 UTC.'
+        # Preserve logging and duplicate protection even for the developer.
+        ok=await c.fetchval('''INSERT INTO nh_requests(uid,mid,model,kind,voice)
+            VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING true''',uid,mid,model,kind,voice)
+        if not ok:
+            return 'Это сообщение уже принято.'
+
 
 async def send_text(m,text):
     text=public(text)
@@ -28,6 +77,7 @@ async def send_text(m,text):
         if text:
             await asyncio.sleep(1)
 
+
 async def attachment(m,fmt,body):
     try:
         raw=await asyncio.to_thread(render,fmt,body)
@@ -35,6 +85,7 @@ async def attachment(m,fmt,body):
         logging.warning('render %s: %s',fmt,type(exc).__name__)
         raise Notice('Файл не сформирован: модель вернула неполный или неподходящий формат. Упростите задание.') from None
     await m.answer_document(BufferedInputFile(raw,filename='NeuroHub.'+fmt),caption='Готово · '+fmt.upper())
+
 
 class Albums:
     def __init__(self):
@@ -54,11 +105,17 @@ class Albums:
         self.closed[key]=time.monotonic()+600
         return [rows[n] for n in sorted(rows)]
 
+
 class App:
     def __init__(self,pool,http):
         self.pool,self.http=pool,http
         self.allowed={int(x.strip()) for x in os.getenv('ALLOWED_IDS','').split(',') if x.strip()}
         self.public=os.getenv('PUBLIC_ACCESS','0')=='1'
+        self.owner=dev_id()
+        self.uncap=os.getenv('DEV_UNCAP_OUTPUT','0').strip()=='1'
+        if self.owner and not self.public and self.owner not in self.allowed:
+            logging.warning('DEV_ID not in ALLOWED_IDS: developer mode inactive for closed access.')
+            self.owner=0
         self.busy=set()
         self.slots=asyncio.Semaphore(db.number('MAX_PARALLEL',4))
         self.cooldown={}
@@ -68,8 +125,22 @@ class App:
         self.tasks=set()
         self.late=set()
 
-    def client(self,fmt=None):
-        return media.Client(self.http,os.environ['PLUSVIBE_API_KEY'],db.number('MAX_FILE_OUTPUT',8192) if fmt else db.number('MAX_OUTPUT',4096),fmt)
+    def developer(self,uid):
+        return bool(self.owner and uid==self.owner)
+
+    def client(self,uid,fmt=None):
+        cls=DeveloperClient if self.developer(uid) and self.uncap else media.Client
+        limit=db.number('MAX_FILE_OUTPUT',8192) if fmt else db.number('MAX_OUTPUT',4096)
+        return cls(self.http,os.environ['PLUSVIBE_API_KEY'],limit,fmt)
+
+    def dev_status(self):
+        limit='не передаётся (действуют правила модели)' if self.uncap else 'включён (MAX_OUTPUT, MAX_FILE_OUTPUT)'
+        return ('🛠 NeuroHub 1.1.1 · режим разработчика\n'
+                'Дневные квоты текста и изображений: выключены\n'
+                'Общий дневной лимит: не применяется\n'
+                'Пауза между запросами: выключена\n'
+                'max_tokens: '+limit+'\n'
+                'Защита от дублей и ограничения ресурсов сохранены. Вызовы API платные.')
 
     async def sweep(self):
         while True:
@@ -101,6 +172,8 @@ class App:
             if cb:
                 return await event.answer('Закрытое тестирование',show_alert=True)
             return await m.answer('Сейчас идёт закрытое тестирование. Ваш Telegram ID: '+str(uid))
+        if not cb and (m.text or '').strip()=='/dev':
+            return await m.answer(self.dev_status() if self.developer(uid) else 'Режим разработчика не активен для этого аккаунта.')
         if not cb and m.media_group_id:
             key=(uid,m.media_group_id)
             if not self.albums.add(key,m):
@@ -176,13 +249,16 @@ class App:
             raise Notice('Неизвестная команда. Список: /help')
         act=(event.data or '') if cb else actions.get(cmd,'')
         if act=='home':
-            return await ui.show(event,ui.menu(model))
+            msg,kb=ui.menu(model)
+            return await ui.show(event,(msg.replace('NeuroHub · 1.1\n','NeuroHub · 1.1.1\n'),kb))
         if act in ('texts','images'):
             return await ui.show(event,ui.models(model,act))
         if act in ('help','privacy','files'):
             return await ui.show(event,({'help':ui.HELP,'privacy':ui.PRIVACY,'files':ui.FILES}[act],ui.back()))
         if act=='profile':
-            desc=f'Профиль · {uid}\nМодель: {NAMES[model]}\nВалюта: Токен\nВ версии 1.1 платежи отключены.'
+            desc=f'Профиль · {uid}\nМодель: {NAMES[model]}\nВалюта: Токен\nВ версии 1.1.1 платежи отключены.'
+            if self.developer(uid):
+                desc+='\n🛠 Разработчик · /dev'
             return await ui.show(event,(desc,ui.back()))
         if act in ('reset','clear'):
             self.pending.pop(uid,None)
@@ -230,18 +306,20 @@ class App:
                 raise Notice('Поиск в интернете для вложений отключён. Отправьте задание без /web.')
             if model not in TEXT and (fmt or any(media.spec(x)[1] not in media.PIC for x in items)):
                 raise Notice('Для документов выберите текстовую модель в /models и отправьте задание с файлом.')
-        now=time.monotonic()
-        if self.cooldown.get(uid,0)>now:
-            raise Notice('Подождите несколько секунд и повторите запрос.')
-        if self.slots.locked():
-            raise Notice('Все места заняты. Попробуйте чуть позже.')
-        self.cooldown[uid]=now+3
+        if not self.developer(uid):
+            now=time.monotonic()
+            if self.cooldown.get(uid,0)>now:
+                raise Notice('Подождите несколько секунд и повторите запрос.')
+            self.cooldown[uid]=now+3
+            if self.slots.locked():
+                raise Notice('Все места заняты. Попробуйте чуть позже.')
+        # Developer waits for a free slot rather than skipping the server's memory guard.
         async with self.slots:
             if act=='last':
                 row=await self.pool.fetchrow('''SELECT model,job_id,mid FROM nh_requests WHERE uid=$1 AND job_id IS NOT NULL ORDER BY created_at DESC LIMIT 1''',uid)
                 if not row:
                     raise Notice('Сохранённых заданий нет.')
-                url=await self.client().result(row['job_id'])
+                url=await self.client(uid).result(row['job_id'])
                 if not url:
                     raise Notice('Изображение пока не готово. Проверьте /last позже.')
                 await media.deliver(m,url,row['model'])
@@ -266,7 +344,7 @@ class App:
             model=ui.FALLBACK
             cfg=settings(model,saved)
         mid=m.message_id
-        issue=await db.reserve(self.pool,uid,mid,model,kind,bool(m.voice))
+        issue=await reserve(self.pool,self.owner,uid,mid,model,kind,bool(m.voice))
         if issue:
             raise Notice(issue)
         self.pending.pop(uid,None)
@@ -277,13 +355,13 @@ class App:
             async with asyncio.timeout(440):
                 if m.voice:
                     f=await m.bot.download(m.voice)
-                    text=await self.client().transcribe(f.read())
+                    text=await self.client(uid).transcribe(f.read())
                 if not text or len(text)>4096:
                     raise Notice('Пришлите задание от 1 до 4096 символов.')
                 images,docs=await media.load(items,editing)
                 if not editing:
                     fmt=fmt or infer(text)
-                    api=self.client(fmt)
+                    api=self.client(uid,fmt)
                     ctx=await db.history(self.pool,uid,selected)
                     mode='off' if items or fmt else web_mode(text,cfg['web'],override)
                     if fmt and override=='on':
@@ -301,7 +379,7 @@ class App:
                     question=('[Вложения: '+str(len(items))+'] ' if items else '')+text
                     await db.remember(self.pool,uid,selected,public(question),result)
                 else:
-                    api=self.client()
+                    api=self.client(uid)
                     job=await api.create(model,cfg,text,images)
                     await self.pool.execute('UPDATE nh_requests SET job_id=$3 WHERE uid=$1 AND mid=$2',uid,mid,job)
                     state='submitted'
@@ -317,6 +395,7 @@ class App:
                 with suppress(TelegramAPIError):
                     await progress.delete()
             await db.finish(self.pool,uid,mid,state,usage)
+
 
 async def main():
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
@@ -337,7 +416,7 @@ async def main():
                 await asyncio.sleep(3)
                 await bot.delete_webhook(drop_pending_updates=False)
                 await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in COMMANDS])
-                logging.info('NeuroHub 1.1: polling, public=%s, allowed=%d',app.public,len(app.allowed))
+                logging.info('NeuroHub 1.1.1: polling, public=%s, allowed=%d, developer=%s',app.public,len(app.allowed),bool(app.owner))
                 await dp.start_polling(bot,close_bot_session=False,allowed_updates=['message','callback_query'])
             finally:
                 work=[sweep,*app.tasks]
@@ -349,6 +428,7 @@ async def main():
         with suppress(asyncio.CancelledError):
             await gc
         await pool.close()
+
 
 if __name__=='__main__':
     try:
