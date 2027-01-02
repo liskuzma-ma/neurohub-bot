@@ -2,7 +2,7 @@ import io, json, os, zipfile, unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock,patch
 import media,projects,project_reader
-from provider import Usage,PlusVibe
+from provider import Usage,PlusVibe,Notice
 
 def archive(files):
     raw=io.BytesIO()
@@ -10,6 +10,12 @@ def archive(files):
         for name,data in files:
             z.writestr(name,data)
     return raw.getvalue()
+
+def response(text):
+    return {'choices':[{'message':{'content':text},'finish_reason':'stop'}],'usage':{'prompt_tokens':4,'completion_tokens':1}}
+
+def large(prompt='Объясни проект'):
+    return projects.Input(prompt,[{'index':1,'project':[['src/a.py','x=1\n'*10000],['src/b.py','LAST_MARKER']]}],[])
 
 class ProjectTests(unittest.IsolatedAsyncioTestCase):
     async def test_full_pipeline(self):
@@ -48,26 +54,44 @@ class ProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(projects.matches('root/src/main.py','src/main.py'))
         self.assertFalse(projects.matches('root/src2/main.py','src/'))
 
-    async def test_multistep(self):
-        files=[['src/a.py','x=1\n'*10000],['src/b.py','LAST_MARKER']]
-        req=projects.Input('Проверь проект',[{'index':1,'project':files}],[])
+    async def test_no_extra_final_request(self):
         client=media.Client(None,'fake',4096)
-        obj={'choices':[{'message':{'content':'notes'},'finish_reason':'stop'}],'usage':{'prompt_tokens':4,'completion_tokens':1}}
-        usage=Usage()
-        with patch.dict(os.environ,{'PROJECT_AUTO_REVIEW':'0','PROJECT_BLOCK_KIB':'32','PROJECT_MAX_BLOCKS':'8'}),patch.object(PlusVibe,'request',new_callable=AsyncMock,return_value=obj) as api:
-            info=await client.chat('gpt-6-luna',{},[],req,'off',usage)
-            self.assertIn('Обзор:',info)
+        for prompt in ('Объясни проект','Обзор: Проверь проект'):
+            usage=Usage()
+            with patch.dict(os.environ,{'PROJECT_AUTO_REVIEW':'1','PROJECT_BLOCK_KIB':'32','PROJECT_MAX_BLOCKS':'8'}),patch.object(PlusVibe,'request',new_callable=AsyncMock,side_effect=[response('FIRST'),response('SECOND')]) as api:
+                answer=await client.chat('gpt-6-luna',{},[],large(prompt),'off',usage)
+                self.assertIn('2 из 2',answer)
+                self.assertIn('FIRST',answer)
+                self.assertIn('SECOND',answer)
+                self.assertEqual(api.await_count,2)
+                self.assertEqual(usage.input,8)
+
+    async def test_partial_504(self):
+        client=media.Client(None,'fake',4096)
+        with patch.dict(os.environ,{'PROJECT_AUTO_REVIEW':'1','PROJECT_BLOCK_KIB':'32','PROJECT_MAX_BLOCKS':'8'}),patch.object(PlusVibe,'request',new_callable=AsyncMock,side_effect=[response('KEEP_THIS'),Notice('Код 504')]) as api:
+            answer=await client.chat('gpt-6-luna',{},[],large(),'off',Usage())
+            self.assertIn('KEEP_THIS',answer)
+            self.assertIn('1 из 2',answer)
+            self.assertIn('504',answer)
+            self.assertEqual(api.await_count,2)
+
+    async def test_single_budget_and_tree(self):
+        client=media.Client(None,'fake',4096)
+        with patch.dict(os.environ,{'PROJECT_AUTO_REVIEW':'0','PROJECT_BLOCK_KIB':'32','PROJECT_MAX_BLOCKS':'8'}),patch.object(PlusVibe,'request',new_callable=AsyncMock,return_value=response('OK')) as api:
+            self.assertIn('src/b.py',await client.chat('gpt-6-luna',{},[],large('@tree'),'off',Usage()))
             api.assert_not_awaited()
-            req.prompt='@tree'
-            self.assertIn('src/b.py',await client.chat('gpt-6-luna',{},[],req,'off',usage))
-            api.assert_not_awaited()
-            req.prompt='Обзор: Проверь проект'
-            answer=await client.chat('gpt-6-luna',{},[],req,'off',usage)
-            self.assertIn('2 из 2',answer)
-            self.assertEqual(api.await_count,3)
-            self.assertEqual(usage.input,12)
-            req.prompt='@files src/b.py\nПроверь этот модуль'
-            await client.chat('gpt-6-luna',{},[],req,'off',usage)
+            answer=await client.chat('gpt-6-luna',{},[],large('Объясни b.py'),'off',Usage())
+            self.assertIn('Частичный разбор',answer)
+            self.assertEqual(api.await_count,1)
+            self.assertIn('LAST_MARKER',api.await_args.kwargs['payload']['messages'][-1]['content'])
+            await client.chat('gpt-6-luna',{},[],large('@files src/b.py\nПроверь этот модуль'),'off',Usage())
             last=api.await_args.kwargs['payload']['messages'][-1]['content']
             self.assertIn('LAST_MARKER',last)
             self.assertNotIn('src/a.py',last)
+
+    async def test_all_failed(self):
+        client=media.Client(None,'fake',4096)
+        with patch.dict(os.environ,{'PROJECT_AUTO_REVIEW':'1','PROJECT_BLOCK_KIB':'32','PROJECT_MAX_BLOCKS':'8'}),patch.object(PlusVibe,'request',new_callable=AsyncMock,side_effect=Notice('Код 504')) as api:
+            with self.assertRaisesRegex(Notice,'504'):
+                await client.chat('gpt-6-luna',{},[],large(),'off',Usage())
+            self.assertEqual(api.await_count,2)
